@@ -374,6 +374,7 @@ IFN FTSCP,<
 
 DRQPTY:	CALL	GPSTR		;TERM
 	 JRST	DRQNO
+	CALL	TRMSET		;VT100-like TERM: set the line's type first
 	TMSG	<[pty-req, TERM=>
 	CALL	PRSTR
 	TMSG	<]
@@ -461,6 +462,70 @@ DRQREP:	SKIPN	RQW
 	CALL	SNDPKT
 	 JFCL
 	RETSKP
+
+;TRMSET - T2/T3 = the TERM string from pty-req (one byte per word).
+;If it names a VT100-compatible terminal (xterm, iTerm, screen, vt100...),
+;set the PTY line's TOPS-20 terminal type to VT100.  Done before SETTTY:
+;STTYP% resets the width and length to the type's defaults, so the
+;client's window size must be applied after it.  Preserves T2, T3.
+
+TRMSET:	PUSH	P,T2
+	PUSH	P,T3
+	PUSH	P,Q2
+	MOVSI	Q2,-TRMNUM
+TRMSE1:	MOVE	T2,-2(P)	;String address
+	MOVE	T3,-1(P)	; and length
+	MOVE	T1,TRMTAB(Q2)
+	CALL	TRMPFX
+	 AOBJN	Q2,TRMSE1	;No match: try the next name
+	JUMPGE	Q2,TRMSE3	;None matched: leave the type alone
+	MOVEI	T1,.TTDES
+	ADD	T1,LINE
+	MOVEI	T2,.TT100
+	STTYP%
+	 ERJMP	[TMSG	<[Could not set terminal type VT100]
+>
+		 JRST	TRMSE3]
+	TMSG	<[Terminal type set to VT100]
+>
+TRMSE3:	POP	P,Q2
+	POP	P,T3
+	POP	P,T2
+	RET
+
+TRMTAB:	[ASCIZ /xterm/]		;xterm, xterm-256color, xterm-kitty, iTerm
+	[ASCIZ /vt1/]		;vt100, vt102, vt125...
+	[ASCIZ /vt2/]		;vt220...
+	[ASCIZ /vt3/]		;vt320...
+	[ASCIZ /vt4/]		;vt420...
+	[ASCIZ /screen/]
+	[ASCIZ /tmux/]
+	[ASCIZ /ansi/]
+	[ASCIZ /linux/]
+	[ASCIZ /rxvt/]
+	[ASCIZ /putty/]
+TRMNUM==.-TRMTAB
+
+;TRMPFX - skip return if the string at T2 (T3 bytes) starts with the
+;lowercase ASCIZ text at T1 (string letters are folded to lowercase).
+;Clobbers T1-T4.
+
+TRMPFX:	PUSH	P,Q1
+	HRLI	T1,(POINT 7,)
+TRMPF1:	ILDB	T4,T1
+	JUMPE	T4,TRMPF3	;End of the name: match
+	SOJL	T3,TRMPF2	;String ended first
+	MOVE	Q1,(T2)
+	CAIL	Q1,"A"
+	 CAILE	Q1,"Z"
+	  CAIA
+	   ADDI	Q1,40
+	CAME	Q1,T4
+	 JRST	TRMPF2
+	AOJA	T2,TRMPF1
+TRMPF3:	AOS	-1(P)
+TRMPF2:	POP	P,Q1
+	RET
 
 ;SETTTY - T1/ width, T2/ height: set the PTY line's width and length
 
