@@ -126,16 +126,3 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC1DC9mXzYJG51234567890TVgVpd7ggggggggggg48
 9DNPmcQ2j4SPtVwrvUKMXiU4jpHrr7cd4EeOEyyyyyyyyyyV4Hozy+l4XHfHU8y2TgdWFghRhg32dmj21gDE8o72P1rTGRg2T0Rwtb3nFTCmj+ahAk2SpoEvg4tjuQphyvEIuNdYze
 WriiUM4pLs0Q8ZF8Mi2QuOAh+1akXATx/o6RFSUAYTubksFy8UEeuhECj0GwHmjCetJPqfEdkwea1Gm0nSziX/CkBhYuMUwrhv gazonk@karma
 ```
-
-### Testing the ECDSA code
-ECTST runs SHA-384 and ECDSA P-256/P-384 test vectors (ECV.MAC) and prints
-one line per test with its CPU time:
-
-```
-@LOAD ECTST,ECV,ECDSA,ECCON,SHA2,SHAK
-@START
-```
-
-ECV.MAC and the curve constants in ECCON.MAC are generated with
-`python3 tools/genec.py` (needs the Python cryptography package);
-tools/ecmodel.py is a Python model of the algorithm used in ECDSA.MAC.
