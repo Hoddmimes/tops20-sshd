@@ -1,6 +1,6 @@
-	TITLE	SHA2 - SHA-256 and SHA-512 for TOPS-20
+	TITLE	SHA2 - SHA-256, SHA-384 and SHA-512 for TOPS-20
 
-;FIPS 180-4 SHA-256 and SHA-512.
+;FIPS 180-4 SHA-256, SHA-384 and SHA-512.
 ;
 ;Data representation: messages and digests are arrays of 8-bit bytes
 ;stored one byte per word (right-justified), which is how the SSH
@@ -17,6 +17,7 @@
 ;  T1/ ctx  T2/ addr               CALL S256F   ;Finish, 32 bytes to addr
 ;
 ;  S512I, S512U, S512F likewise, 64-byte digest.
+;  S384I, S384U, S384F likewise, 48-byte digest (SHA-512 context).
 ;
 ;Context sizes: S256SZ and S512SZ words (also exported).
 ;
@@ -27,8 +28,9 @@
 	SALL
 
 	INTERN	S256I,S256U,S256F,S512I,S512U,S512F
+	INTERN	S384I,S384U,S384F
 	INTERN	S256SZ,S512SZ
-	EXTERN	K256,K512,H256I,H512I
+	EXTERN	K256,K512,H256I,H512I,H384I
 
 ;Accumulators
 
@@ -74,6 +76,7 @@ WV:	BLOCK	^D16		;SHA-512 working variables a..h (pairs)
 	WG=WV+14
 	WH=WV+16
 TT1:	BLOCK	2		;SHA-512 T1 temporary (pair)
+H384T:	BLOCK	^D64		;SHA-384: the full SHA-512 output
 
 SUBTTL	Macros
 
@@ -413,8 +416,32 @@ S512I1:	MOVE	T3,H512I(T2)
 	SETZM	S5.BLN(T1)
 	RET
 
-;S512U - hash bytes.  T1/ ctx, T2/ address, T3/ count
+;S384I - initialise a SHA-384 context (a SHA-512 one).  T1/ ctx
 
+S384I:	MOVSI	T2,-20
+	MOVE	T4,T1
+S384I1:	MOVE	T3,H384I(T2)
+	MOVEM	T3,S5.H(T4)
+	ADDI	T4,1
+	AOBJN	T2,S384I1
+	SETZM	S5.CNT(T1)
+	SETZM	S5.BLN(T1)
+	RET
+
+;S384F - finish SHA-384.  T1/ ctx, T2/ output address (48 words)
+
+S384F:	PUSH	P,T2
+	MOVEI	T2,H384T
+	CALL	S512F
+	POP	P,T2
+	HRLI	T2,H384T	;The first 48 bytes
+	MOVEI	T1,^D47(T2)
+	BLT	T2,(T1)
+	RET
+
+;S512U, S384U - hash bytes.  T1/ ctx, T2/ address, T3/ count
+
+S384U:
 S512U:	SAVREG
 	MOVE	CTX,T1
 	MOVEM	T2,USRC

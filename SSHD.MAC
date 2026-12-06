@@ -19,7 +19,7 @@
 	EXTERN	SDLEN,SDAT,EDVRFY,GPBYT,USRDIS,PWAUTH,CFGQ
 	EXTERN	NSESS,SESFH,SESNO,NEWFH,FACS,MFULL,ISSESS,SPFH,CFMAXS,RNDMIX,RNDTIM
 	EXTERN	EXENAM,SACS,RNDB,MYUSR,NETMSG
-	EXTERN	PKTYP,BPTR,BEND,RSARG,RSAVFY,U4GET
+	EXTERN	PKTYP,BPTR,BEND,RSARG,RSAVFY,U4GET,ECARG,ECVRFY
 	EXTERN	LGDEAD,LGTMO,SESNUM,DRAIN,SPSTA,CTLSTP,CTLRST,CTLSTA,CFLGTO,CJBLK
 	INTERN	FATAL
 
@@ -976,11 +976,11 @@ SESS6:	TMSG	<H = >
 	CALL	SNDPKT
 	 JRST	NETERR
 
-;User authentication: "publickey" (ssh-ed25519 keys listed in the
-;user's authorized keys file) and "password" (unless SSHD.CFG has
-;PASSWORD-AUTHENTICATION NO).  Users listed with DISABLE-USER are
-;refused.  3 failed passwords or signatures, or 20 requests in all,
-;disconnect.
+;User authentication: "publickey" (ssh-ed25519, ssh-rsa and ECDSA
+;P-256/P-384 keys listed in the user's authorized keys file) and
+;"password" (unless SSHD.CFG has PASSWORD-AUTHENTICATION NO).  Users
+;listed with DISABLE-USER are refused.  3 failed passwords or
+;signatures, or 20 requests in all, disconnect.
 
 	SETZM	AUTHF
 	SETZM	AUTHN
@@ -1063,7 +1063,7 @@ AUTHA1:	MOVE	T1,ALGTAB(Q1)
 	CALL	STREQ
 	 SKIPA
 	JRST	AUTHA2
-	CAIGE	Q1,2
+	CAIGE	Q1,4
 	 AOJA	Q1,AUTHA1
 	PUSH	P,T2		;Not one of ours
 	PUSH	P,T3
@@ -1087,6 +1087,8 @@ AUTHA2:	MOVEM	Q1,PKTYP
 	MOVE	T1,KTYTAB(Q1)	;Must fit the algorithm
 	CALL	STREQ
 	 JRST	AUTHNO
+	CAIL	Q1,3
+	 JRST	AUTHA5
 	JUMPN	Q1,AUTHA3
 	CALL	GBSTR		;ssh-ed25519: string key (32)
 	 JRST	AUTHNO
@@ -1104,6 +1106,18 @@ AUTHA3:	CALL	GBSTR		;ssh-rsa: mpint e, mpint n
 	 JRST	AUTHNO
 	MOVEM	T2,RSARG+2	;RA.NA, RA.NL
 	MOVEM	T3,RSARG+3
+	JRST	AUTHA4
+AUTHA5:	CALL	GBSTR		;ECDSA: string curve, string point Q
+	 JRST	AUTHNO
+	MOVE	T1,CRVTAB-3(Q1)	;The curve of the algorithm
+	CALL	STREQ
+	 JRST	AUTHNO
+	CALL	GBSTR
+	 JRST	AUTHNO
+	MOVEM	T2,ECARG+1	;EC.QA, EC.QL
+	MOVEM	T3,ECARG+2
+	MOVEI	T1,-3(Q1)	;EC.CRV: 0 P-256, 1 P-384
+	MOVEM	T1,ECARG+0
 AUTHA4:	MOVE	T1,BPTR		;Nothing may follow
 	CAME	T1,BEND
 	 JRST	AUTHNO
@@ -1170,6 +1184,8 @@ AUTHP2:	CALL	GPSTR		;signature: string algorithm, string sig
 	HRRI	T1,SDAT+4+^D32
 	MOVE	T2,PKSGX
 	BLT	T1,SDAT+4+^D32-1(T2)
+	CAIL	Q1,3
+	 JRST	AUTHP5
 	JUMPN	Q1,AUTHP3
 	CAIE	Q3,^D64		;Ed25519
 	 JRST	AUTHSB
@@ -1192,6 +1208,16 @@ AUTHP3:	MOVEM	Q2,RSARG+4	;RSA: RA.SA, RA.SL
 	MOVEI	T1,RSARG
 	CALL	RSAVFY
 	 JRST	AUTHSB
+	JRST	AUTHP4
+AUTHP5:	MOVEM	Q2,ECARG+3	;ECDSA: EC.SA, EC.SL (mpint r, mpint s)
+	MOVEM	Q3,ECARG+4
+	MOVEI	T1,SDAT		;EC.MA, EC.ML
+	MOVEM	T1,ECARG+5
+	MOVE	T1,SDLEN
+	MOVEM	T1,ECARG+6
+	MOVEI	T1,ECARG
+	CALL	ECVRFY
+	 JRST	AUTHSB
 AUTHP4:	TMSG	<[Signature verified]
 >
 	CALL	CLRPW		;No password: the key is the proof
@@ -1200,14 +1226,20 @@ AUTHP4:	TMSG	<[Signature verified]
 	 JRST	AUTHBD
 	JRST	AUTHOK
 
-;Signature algorithms (PKTYP 0-2) and the key types they go with
+;Signature algorithms (PKTYP 0-4) and the key types they go with
 
 ALGTAB:	[ASCIZ /ssh-ed25519/]
 	[ASCIZ /rsa-sha2-256/]
 	[ASCIZ /rsa-sha2-512/]
+	[ASCIZ /ecdsa-sha2-nistp256/]
+	[ASCIZ /ecdsa-sha2-nistp384/]
 KTYTAB:	[ASCIZ /ssh-ed25519/]
 	[ASCIZ /ssh-rsa/]
 	[ASCIZ /ssh-rsa/]
+	[ASCIZ /ecdsa-sha2-nistp256/]
+	[ASCIZ /ecdsa-sha2-nistp384/]
+CRVTAB:	[ASCIZ /nistp256/]	;ECDSA curve names (PKTYP 3, 4)
+	[ASCIZ /nistp384/]
 
 ;GBSTR - next SSH string of the blob at BPTR (ending at BEND): T2/T3 =
 ;address/length.  Skip return if it fits.
@@ -1249,7 +1281,7 @@ EXTIN2:	HRRZ	T1,T3
 	CALL	OP32
 	MOVEI	T2,[ASCIZ /server-sig-algs/]
 	CALL	OPASZ
-	MOVEI	T2,[ASCIZ /ssh-ed25519,rsa-sha2-256,rsa-sha2-512/]
+	MOVEI	T2,[ASCIZ /ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,rsa-sha2-256,rsa-sha2-512/]
 	CALL	OPASZ
 	CALL	SNDPKT
 	 JFCL

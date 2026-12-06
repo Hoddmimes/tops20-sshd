@@ -16,7 +16,7 @@ The script BUILD.CMD will compile and build the SSHD and the SSHRUN executables
 
 ```
 @COMPILE SSHDEF
-@LOAD /COMPILE SSHD,SSHDAT,SSHKEX,SSHPKT,SSHCON,SSHLOG,SSHCFG,SSHKEY,SSHUTL,SSHSCP,CHACHA,POLY,FE255,X25519,SC255,ED255,EDCON,RSA,SHA2,SHAK
+@LOAD /COMPILE SSHD,SSHDAT,SSHKEX,SSHPKT,SSHCON,SSHLOG,SSHCFG,SSHKEY,SSHUTL,SSHSCP,CHACHA,POLY,FE255,X25519,SC255,ED255,EDCON,RSA,ECDSA,ECCON,SHA2,SHAK
 @SAVE SSHD
 ```
 
@@ -108,14 +108,34 @@ scp -O 'user@tops20host:*.MAC' .
 ### User Authorized SSH Keys
 The setting _AUTHORIZED-KEYS_ in the SSHD.CFG will point out the file where the SSHD server will try to locate the SSH keys being authorized for the user. The file must be located the the user top directory.
 
+Supported key types: ssh-ed25519, ssh-rsa (1024-4096 bits, signed with
+rsa-sha2-256 or rsa-sha2-512) and ECDSA ecdsa-sha2-nistp256 and
+ecdsa-sha2-nistp384. Generate an ECDSA key with e.g.
+`ssh-keygen -t ecdsa -b 384`.
+
 ```
 ; SSH-AUTH-KEYS.TXT - SSH public keys allowed to log in as GAZONK
 ; One key per line, as in OpenSSH's authorized_keys:
 ;   ssh-ed25519 <base64 key> <comment>
 ;   ssh-rsa <base64 key> <comment>      (RSA 1024-4096 bits)
+;   ecdsa-sha2-nistp256 <base64 key> <comment>
+;   ecdsa-sha2-nistp384 <base64 key> <comment>
 ;   Other key formats currently not suported.
 ;
 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC1DC9mXzYJG51234567890TVgVpd7ggggggggggg4871yhOJQZUXyj3GIywsRoEGSPM4nsF7sXfk4PsxxxxxxxxxxK30Rp2GAV+n
 9DNPmcQ2j4SPtVwrvUKMXiU4jpHrr7cd4EeOEyyyyyyyyyyV4Hozy+l4XHfHU8y2TgdWFghRhg32dmj21gDE8o72P1rTGRg2T0Rwtb3nFTCmj+ahAk2SpoEvg4tjuQphyvEIuNdYze
 WriiUM4pLs0Q8ZF8Mi2QuOAh+1akXATx/o6RFSUAYTubksFy8UEeuhECj0GwHmjCetJPqfEdkwea1Gm0nSziX/CkBhYuMUwrhv gazonk@karma
 ```
+
+### Testing the ECDSA code
+ECTST runs SHA-384 and ECDSA P-256/P-384 test vectors (ECV.MAC) and prints
+one line per test with its CPU time:
+
+```
+@LOAD ECTST,ECV,ECDSA,ECCON,SHA2,SHAK
+@START
+```
+
+ECV.MAC and the curve constants in ECCON.MAC are generated with
+`python3 tools/genec.py` (needs the Python cryptography package);
+tools/ecmodel.py is a Python model of the algorithm used in ECDSA.MAC.

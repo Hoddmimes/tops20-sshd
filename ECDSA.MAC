@@ -1,0 +1,831 @@
+	TITLE	ECDSA - ECDSA P-256 and P-384 signature verification for TOPS-20
+
+;ECDSA verification (FIPS 186-4, RFC 5656) on the NIST curves P-256
+;(with SHA-256) and P-384 (with SHA-384), for the SSH algorithms
+;ecdsa-sha2-nistp256 and ecdsa-sha2-nistp384.
+;
+;Numbers are 12-word arrays of 32-bit limbs, least significant first
+;(P-256 uses 8 of them).  Arithmetic mod p and mod n is Montgomery
+;multiplication (FIPS: product scanning of a*b and m*n together, each
+;column summed in a double word with MUL and DADD).  Points use
+;Jacobian coordinates (a = -3); u1*G + u2*Q is computed in one pass
+;(Shamir's trick, table G, Q, G+Q).  Verification handles only public
+;data, so nothing here needs to be constant time.
+;
+;Call:	T1/ argument block (byte strings one byte per word)
+;	  +EC.CRV		0 = P-256, 1 = P-384
+;	  +EC.QA, +EC.QL	public key point (04 || X || Y)
+;	  +EC.SA, +EC.SL	signature blob: mpint r, mpint s
+;	  +EC.MA, +EC.ML	signed message
+;	CALL	ECVRFY		;skip return if the signature is valid
+;Clobbers T1-T4 only.  The constants are in ECCON (tools/genec.py).
+
+	SEARCH	MONSYM,MACSYM
+	SALL
+
+	INTERN	ECVRFY
+	EXTERN	CP256,CP384
+	EXTERN	S256I,S256U,S256F,S384I,S384U,S384F
+
+	T1=1
+	T2=2
+	T3=3
+	T4=4
+	A=5			;Column sum (double word A,A1)
+	A1=6
+	B=7			;Product (double word B,B1)
+	B1=10
+	J=11			;Index up (a[j], m[j])
+	L=12			;Index down (b[i-j], n[i-j])
+	CNT=13
+	I=14			;Column
+	TP=15			;Point table entry (PADD)
+	BI=16			;Scalar bit (main loop)
+	CP=A			;ECV: curve descriptor (MMUL and the
+				; others keep ACs 5-16)
+	P=17
+
+EC.CRV==0
+EC.QA==1
+EC.QL==2
+EC.SA==3
+EC.SL==4
+EC.MA==5
+EC.ML==6
+
+;Curve descriptor (ECCON)
+
+CV.K==0				;Limbs
+CV.NB==1			;Bytes
+CV.P==2				;p
+CV.PNI==3			;-1/p mod 2^32 (a value)
+CV.PR1==4			;R mod p
+CV.PR2==5			;R^2 mod p
+CV.B==6				;b (Montgomery form)
+CV.GX==7			;G (Montgomery form)
+CV.GY==10
+CV.N==11			;n
+CV.NNI==12			;-1/n mod 2^32 (a value)
+CV.NR1==13			;R mod n
+CV.NR2==14			;R^2 mod n
+CV.NM2==15			;n-2
+CV.PMN==16			;p-n
+CV.H==17			;0 SHA-256, 1 SHA-384
+
+NW==^D12			;Words in a number
+
+;Points: X, Y, Z, then flags
+
+PX==0
+PY==NW
+PZ==2*NW
+PINF==3*NW			;Nonzero: the point at infinity
+PAFF==3*NW+1			;Nonzero: Z = 1 (mixed addition)
+PSZ==3*NW+2
+
+ARGP:	BLOCK	1
+CRV:	BLOCK	1		;Curve descriptor
+NK:	BLOCK	1		;Limbs
+NBY:	BLOCK	1		;Bytes
+NINV:	BLOCK	1		;-1/m mod 2^32 for the current modulus
+MODN:	BLOCK	NW		;Current modulus m (p or n)
+MDST:	BLOCK	1		;MMUL destination
+MA:	BLOCK	NW		;MMUL operands
+MB:	BLOCK	NW
+MM:	BLOCK	NW		;MMUL quotient digits
+MR:	BLOCK	NW		;MMUL result
+TMP:	BLOCK	NW		;MADD and compare scratch
+PPTR:	BLOCK	1		;Signature parsing: where we are
+PEND:	BLOCK	1		; and its end
+HCTX:	BLOCK	^D200		;SHA context (S512SZ = 146 words)
+HASH:	BLOCK	^D64
+
+NR:	BLOCK	NW		;r
+NS:	BLOCK	NW		;s
+NE:	BLOCK	NW		;e = hash
+NSM:	BLOCK	NW		;s R mod n
+NW1:	BLOCK	NW		;1/s (Montgomery form)
+U1:	BLOCK	NW		;e/s mod n
+U2:	BLOCK	NW		;r/s mod n
+QX:	BLOCK	NW		;Public key (then Montgomery form)
+QY:	BLOCK	NW
+V1:	BLOCK	NW		;Temporaries
+V2:	BLOCK	NW
+
+RP:	BLOCK	PSZ		;Running point
+PG:	BLOCK	PSZ		;Table: G, Q, G+Q
+PQ:	BLOCK	PSZ
+PGQ:	BLOCK	PSZ
+PTAB:	0			;Index u1 bit + 2 * u2 bit
+	PG
+	PQ
+	PGQ
+
+D1:	BLOCK	NW		;PDBL temporaries
+D2:	BLOCK	NW
+D3:	BLOCK	NW
+D4:	BLOCK	NW
+D5:	BLOCK	NW
+D6:	BLOCK	NW
+E0:	BLOCK	NW		;PADD temporaries
+E1:	BLOCK	NW
+E2:	BLOCK	NW
+E3:	BLOCK	NW
+E4:	BLOCK	NW
+E5:	BLOCK	NW
+E6:	BLOCK	NW
+E7:	BLOCK	NW
+E8:	BLOCK	NW
+
+M32:	37777777777
+
+;Field operation macros: OP D,X,Y  is  D := X op Y (addresses, may use
+;an index register, e.g. PX(TP)).
+
+DEFINE	EMUL(D,X,Y),<
+	MOVEI	T1,D
+	MOVEI	T2,X
+	MOVEI	T3,Y
+	CALL	MMUL
+>
+DEFINE	EADD(D,X,Y),<
+	MOVEI	T1,D
+	MOVEI	T2,X
+	MOVEI	T3,Y
+	CALL	MADD
+>
+DEFINE	ESUB(D,X,Y),<
+	MOVEI	T1,D
+	MOVEI	T2,X
+	MOVEI	T3,Y
+	CALL	MSUB
+>
+DEFINE	ECPY(D,X),<
+	MOVEI	T1,D
+	MOVEI	T2,X
+	CALL	NCOPY
+>
+
+SUBTTL	ECVRFY
+
+ECVRFY:	PUSH	P,5
+	PUSH	P,6
+	PUSH	P,7
+	PUSH	P,10
+	PUSH	P,11
+	PUSH	P,12
+	PUSH	P,13
+	PUSH	P,14
+	PUSH	P,15
+	PUSH	P,16
+	MOVEM	T1,ARGP
+	CALL	ECV
+	 SKIPA
+	AOS	-^D10(P)	;Valid
+	POP	P,16
+	POP	P,15
+	POP	P,14
+	POP	P,13
+	POP	P,12
+	POP	P,11
+	POP	P,10
+	POP	P,7
+	POP	P,6
+	POP	P,5
+	RET
+
+ECV:	MOVE	T4,ARGP
+	MOVEI	T1,CP256	;The curve
+	SKIPE	EC.CRV(T4)
+	 MOVEI	T1,CP384
+	MOVEM	T1,CRV
+	MOVE	CP,T1
+	MOVE	T2,CV.K(T1)
+	MOVEM	T2,NK
+	MOVE	T2,CV.NB(T1)
+	MOVEM	T2,NBY
+
+	MOVE	T2,EC.QA(T4)	;Key: 04 || X || Y
+	MOVE	T3,NBY
+	LSH	T3,1
+	ADDI	T3,1
+	CAME	T3,EC.QL(T4)
+	 RET
+	MOVE	T1,(T2)
+	CAIE	T1,4
+	 RET
+	ADDI	T2,1
+	MOVEI	T1,QX
+	MOVE	T3,NBY
+	CALL	LOADB
+	MOVE	T4,ARGP
+	MOVE	T2,EC.QA(T4)
+	ADD	T2,NBY
+	ADDI	T2,1
+	MOVEI	T1,QY
+	MOVE	T3,NBY
+	CALL	LOADB
+
+	MOVE	T4,ARGP		;Signature: mpint r, mpint s, nothing more
+	MOVE	T1,EC.SA(T4)
+	MOVEM	T1,PPTR
+	ADD	T1,EC.SL(T4)
+	MOVEM	T1,PEND
+	MOVEI	T1,NR
+	CALL	GETMPI
+	 RET
+	MOVEI	T1,NS
+	CALL	GETMPI
+	 RET
+	MOVE	T1,PPTR
+	CAME	T1,PEND
+	 RET
+
+	SKIPE	CV.H(CP)	;e = hash of the message
+	 JRST	ECV1
+	MOVEI	T1,HCTX
+	CALL	S256I
+	MOVE	T4,ARGP
+	MOVEI	T1,HCTX
+	MOVE	T2,EC.MA(T4)
+	MOVE	T3,EC.ML(T4)
+	CALL	S256U
+	MOVEI	T1,HCTX
+	MOVEI	T2,HASH
+	CALL	S256F
+	JRST	ECV2
+ECV1:	MOVEI	T1,HCTX
+	CALL	S384I
+	MOVE	T4,ARGP
+	MOVEI	T1,HCTX
+	MOVE	T2,EC.MA(T4)
+	MOVE	T3,EC.ML(T4)
+	CALL	S384U
+	MOVEI	T1,HCTX
+	MOVEI	T2,HASH
+	CALL	S384F
+ECV2:	MOVEI	T1,NE
+	MOVEI	T2,HASH
+	MOVE	T3,NBY
+	CALL	LOADB
+
+;Mod n: 0 < r, s < n; u1 = e/s, u2 = r/s
+
+	MOVE	T1,CRV
+	MOVE	T2,CV.N(T1)
+	MOVE	T3,CV.NNI(T1)
+	CALL	SETMOD
+	MOVEI	T1,NR
+	CALL	INRNG
+	 RET
+	MOVEI	T1,NS
+	CALL	INRNG
+	 RET
+	MOVEI	T1,NSM		;sR = MM(s, R^2)
+	MOVEI	T2,NS
+	MOVE	T3,CV.NR2(CP)
+	CALL	MMUL
+	MOVEI	T1,NW1		;w = (sR)^(n-2) = R/s
+	MOVE	T2,CV.NR1(CP)
+	CALL	NCOPY
+	MOVE	BI,NK
+	LSH	BI,5
+ECV3:	SOJL	BI,ECV4
+	EMUL	NW1,NW1,NW1
+	MOVE	T1,CRV
+	MOVE	T1,CV.NM2(T1)
+	MOVE	T2,BI
+	CALL	BITT
+	JUMPE	T1,ECV3
+	EMUL	NW1,NW1,NSM
+	JRST	ECV3
+ECV4:	EMUL	U1,NE,NW1	;u1 = e/s (e < R, so e need not be < n)
+	EMUL	U2,NR,NW1	;u2 = r/s
+
+;Mod p: the key must be a point on the curve
+
+	MOVE	T1,CRV
+	MOVE	T2,CV.P(T1)
+	MOVE	T3,CV.PNI(T1)
+	CALL	SETMOD
+	MOVEI	T1,QX		;X, Y < p
+	CALL	BELOW
+	 RET
+	MOVEI	T1,QY
+	CALL	BELOW
+	 RET
+	MOVEI	T1,QX		;To Montgomery form
+	MOVEI	T2,QX
+	MOVE	T3,CV.PR2(CP)
+	CALL	MMUL
+	MOVEI	T1,QY
+	MOVEI	T2,QY
+	MOVE	T3,CV.PR2(CP)
+	CALL	MMUL
+	EMUL	V1,QX,QX	;y^2 = x^3 - 3x + b?
+	EMUL	V1,V1,QX
+	ESUB	V1,V1,QX
+	ESUB	V1,V1,QX
+	ESUB	V1,V1,QX
+	MOVEI	T1,V1
+	MOVEI	T2,V1
+	MOVE	T3,CV.B(CP)
+	CALL	MADD
+	EMUL	V2,QY,QY
+	MOVEI	T1,V1
+	MOVEI	T2,V2
+	CALL	NEQ
+	 RET			;Not on the curve
+
+;Table: G, Q (affine), G+Q (Jacobian)
+
+	MOVEI	T1,PG+PX
+	MOVE	T2,CV.GX(CP)
+	CALL	NCOPY
+	MOVEI	T1,PG+PY
+	MOVE	T2,CV.GY(CP)
+	CALL	NCOPY
+	MOVEI	T1,PG+PZ
+	MOVE	T2,CV.PR1(CP)
+	CALL	NCOPY
+	SETZM	PG+PINF
+	SETOM	PG+PAFF
+	ECPY	PQ+PX,QX
+	ECPY	PQ+PY,QY
+	MOVEI	T1,PQ+PZ
+	MOVE	T2,CV.PR1(CP)
+	CALL	NCOPY
+	SETZM	PQ+PINF
+	SETOM	PQ+PAFF
+	MOVEI	T1,RP		;G+Q
+	MOVEI	T2,PG
+	CALL	PCOPY
+	MOVEI	TP,PQ
+	CALL	PADD
+	MOVEI	T1,PGQ
+	MOVEI	T2,RP
+	CALL	PCOPY
+	SETZM	PGQ+PAFF
+
+;R = u1 G + u2 Q, from the top bit down
+
+	SETOM	RP+PINF
+	MOVE	BI,NK
+	LSH	BI,5
+ECV5:	SOJL	BI,ECV7
+	SKIPN	RP+PINF
+	 CALL	PDBL
+	MOVEI	T1,U1
+	MOVE	T2,BI
+	CALL	BITT
+	MOVE	T4,T1
+	MOVEI	T1,U2
+	MOVE	T2,BI
+	CALL	BITT
+	LSH	T1,1
+	IOR	T4,T1
+	JUMPE	T4,ECV5
+	MOVE	TP,PTAB(T4)
+	SKIPE	PINF(TP)	;(G+Q may be infinity)
+	 JRST	ECV5
+	SKIPE	RP+PINF
+	 JRST	ECV6
+	CALL	PADD
+	JRST	ECV5
+ECV6:	MOVEI	T1,RP		;First point: copy it
+	MOVE	T2,TP
+	CALL	PCOPY
+	JRST	ECV5
+
+;Valid if R is not infinity and x(R) mod n = r: X = r Z^2 or, if
+;r + n < p, X = (r + n) Z^2 (mod p)
+
+ECV7:	SKIPE	RP+PINF
+	 RET
+	EMUL	V1,RP+PZ,RP+PZ	;Z^2
+	MOVEI	T1,V2		;r (Montgomery form)
+	MOVEI	T2,NR
+	MOVE	T3,CV.PR2(CP)
+	CALL	MMUL
+	EMUL	V2,V2,V1
+	MOVEI	T1,V2
+	MOVEI	T2,RP+PX
+	CALL	NEQ
+	 SKIPA
+	RETSKP			;Yes
+	MOVEI	T1,TMP		;r < p - n?
+	MOVEI	T2,NR
+	MOVE	T3,CV.PMN(CP)
+	CALL	NSUB
+	JUMPE	T4,R		;No
+	MOVEI	T1,V2		;r + n
+	MOVEI	T2,NR
+	MOVE	T3,CV.N(CP)
+	CALL	NADD
+	MOVEI	T1,V2
+	MOVEI	T2,V2
+	MOVE	T3,CV.PR2(CP)
+	CALL	MMUL
+	EMUL	V2,V2,V1
+	MOVEI	T1,V2
+	MOVEI	T2,RP+PX
+	CALL	NEQ
+	 RET
+	RETSKP
+
+SUBTTL	Points
+
+;PDBL - RP := 2 RP (dbl-2001-b, a = -3).  RP is not infinity.
+
+PDBL:	EMUL	D1,RP+PZ,RP+PZ	;delta = Z^2
+	EMUL	D2,RP+PY,RP+PY	;gamma = Y^2
+	EMUL	D3,RP+PX,D2	;beta = X gamma
+	ESUB	D4,RP+PX,D1	;alpha = 3 (X - delta)(X + delta)
+	EADD	D5,RP+PX,D1
+	EMUL	D4,D4,D5
+	EADD	D5,D4,D4
+	EADD	D4,D5,D4
+	EADD	D3,D3,D3	;4 beta
+	EADD	D3,D3,D3
+	EADD	D5,D3,D3	;8 beta
+	EMUL	D6,D4,D4	;X3 = alpha^2 - 8 beta
+	ESUB	D6,D6,D5
+	EADD	D5,RP+PY,RP+PZ	;Z3 = (Y + Z)^2 - gamma - delta
+	EMUL	D5,D5,D5
+	ESUB	D5,D5,D2
+	ESUB	RP+PZ,D5,D1
+	EMUL	D2,D2,D2	;8 gamma^2
+	EADD	D2,D2,D2
+	EADD	D2,D2,D2
+	EADD	D2,D2,D2
+	ESUB	D3,D3,D6	;Y3 = alpha (4 beta - X3) - 8 gamma^2
+	EMUL	D3,D4,D3
+	ESUB	RP+PY,D3,D2
+	ECPY	RP+PX,D6
+	MOVEI	T1,RP+PZ	;Z3 = 0 (Y was 0): infinity
+	CALL	NZERO
+	 RET
+	SETOM	RP+PINF
+	RET
+
+;PADD - RP := RP + point at TP (add-1998-cmo-2; mixed if PAFF(TP)).
+;Neither is infinity.
+
+PADD:	EMUL	E0,RP+PZ,RP+PZ	;Z1Z1
+	SKIPN	PAFF(TP)
+	 JRST	PADD1
+	ECPY	E1,RP+PX	;U1 = X1
+	ECPY	E2,RP+PY	;S1 = Y1
+	JRST	PADD2
+PADD1:	EMUL	E8,PZ(TP),PZ(TP) ;Z2Z2
+	EMUL	E1,RP+PX,E8	;U1 = X1 Z2Z2
+	EMUL	E2,RP+PY,PZ(TP)	;S1 = Y1 Z2 Z2Z2
+	EMUL	E2,E2,E8
+PADD2:	EMUL	E3,PX(TP),E0	;U2 = X2 Z1Z1
+	EMUL	E4,PY(TP),RP+PZ	;S2 = Y2 Z1 Z1Z1
+	EMUL	E4,E4,E0
+	ESUB	E3,E3,E1	;H = U2 - U1
+	ESUB	E4,E4,E2	;r = S2 - S1
+	MOVEI	T1,E3
+	CALL	NZERO
+	 JRST	PADD3
+	MOVEI	T1,E4		;Same x: the same point (double) or
+	CALL	NZERO		; its negative (infinity)
+	 JRST	[SETOM	RP+PINF
+		 RET]
+	JRST	PDBL
+PADD3:	EMUL	E5,E3,E3	;HH
+	EMUL	E6,E3,E5	;HHH
+	EMUL	E5,E1,E5	;V = U1 HH
+	EMUL	E7,E4,E4	;X3 = r^2 - HHH - 2 V
+	ESUB	E7,E7,E6
+	ESUB	E7,E7,E5
+	ESUB	RP+PX,E7,E5
+	ESUB	E5,E5,RP+PX	;Y3 = r (V - X3) - S1 HHH
+	EMUL	E5,E4,E5
+	EMUL	E6,E2,E6
+	ESUB	RP+PY,E5,E6
+	EMUL	RP+PZ,RP+PZ,E3	;Z3 = Z1 H (Z2)
+	SKIPN	PAFF(TP)
+	 JRST	[EMUL	RP+PZ,RP+PZ,PZ(TP)
+		 JRST	.+1]
+	MOVEI	T1,RP+PZ
+	CALL	NZERO
+	 RET
+	SETOM	RP+PINF
+	RET
+
+;PCOPY - point T1 := point T2
+
+PCOPY:	HRL	T1,T2
+	MOVEI	T2,PSZ-1(T1)
+	BLT	T1,(T2)
+	RET
+
+SUBTTL	Arithmetic
+
+;SETMOD - modulus T2 (address), -1/m mod 2^32 T3
+
+SETMOD:	MOVEM	T3,NINV
+	MOVEI	T1,MODN
+	CALL	NCOPY
+	RET
+
+;MMUL - T1 := T2 * T3 / R mod m (all < m; T1 may be T2 or T3)
+
+MMUL:	PUSH	P,A
+	PUSH	P,A1
+	PUSH	P,B
+	PUSH	P,B1
+	PUSH	P,J
+	PUSH	P,L
+	PUSH	P,CNT
+	PUSH	P,I
+	MOVEM	T1,MDST
+	HRLZ	T4,T2		;Copy the operands
+	HRRI	T4,MA
+	BLT	T4,MA+NW-1
+	HRLZ	T4,T3
+	HRRI	T4,MB
+	BLT	T4,MB+NW-1
+	SETZB	A,A1
+	SETZ	I,
+MMUL1:	SETZ	J,		;Columns 0..k-1: j = 0..i-1, both products
+	MOVE	L,I
+	SKIPG	CNT,I
+	 JRST	MMUL3
+MMUL2:	MOVE	B,MA(J)
+	MUL	B,MB(L)
+	DADD	A,B
+	MOVE	B,MM(J)
+	MUL	B,MODN(L)
+	DADD	A,B
+	ADDI	J,1
+	SUBI	L,1
+	SOJG	CNT,MMUL2
+MMUL3:	MOVE	B,MA(I)		;+ a[i] b[0]
+	MUL	B,MB
+	DADD	A,B
+	MOVE	B,A1		;m[i] = t mod 2^32 * (-1/m) mod 2^32
+	AND	B,M32
+	MUL	B,NINV
+	MOVE	B,B1
+	AND	B,M32
+	MOVEM	B,MM(I)
+	MUL	B,MODN		;+ m[i] n[0]: the low 32 bits become 0
+	DADD	A,B
+	ASHC	A,-^D32
+	ADDI	I,1
+	CAMGE	I,NK
+	 JRST	MMUL1
+MMUL4:	MOVE	J,I		;Columns k..2k-1: j = i-k+1..k-1
+	SUB	J,NK
+	ADDI	J,1
+	MOVE	L,NK
+	SUBI	L,1
+	MOVE	CNT,NK
+	SUB	CNT,J
+	JUMPLE	CNT,MMUL6
+MMUL5:	MOVE	B,MA(J)
+	MUL	B,MB(L)
+	DADD	A,B
+	MOVE	B,MM(J)
+	MUL	B,MODN(L)
+	DADD	A,B
+	ADDI	J,1
+	SUBI	L,1
+	SOJG	CNT,MMUL5
+MMUL6:	MOVE	B,A1		;Result limb i-k
+	AND	B,M32
+	MOVE	T4,I
+	SUB	T4,NK
+	MOVEM	B,MR(T4)
+	ASHC	A,-^D32
+	ADDI	I,1
+	MOVE	T4,NK
+	LSH	T4,1
+	CAMGE	I,T4
+	 JRST	MMUL4
+	JUMPN	A1,MMUL7	;Carry out (A1 = 0 or 1): subtract m
+	MOVEI	T1,TMP		;Below 2m: subtract m if >= m
+	MOVEI	T2,MR
+	MOVEI	T3,MODN
+	CALL	NSUB
+	JUMPN	T4,MMUL8
+	MOVEI	T1,MR
+	MOVEI	T2,TMP
+	CALL	NCOPY
+	JRST	MMUL8
+MMUL7:	MOVEI	T1,MR
+	MOVEI	T2,MR
+	MOVEI	T3,MODN
+	CALL	NSUB
+MMUL8:	MOVE	T1,MDST
+	MOVEI	T2,MR
+	CALL	NCOPY
+	POP	P,I
+	POP	P,CNT
+	POP	P,L
+	POP	P,J
+	POP	P,B1
+	POP	P,B
+	POP	P,A1
+	POP	P,A
+	RET
+
+;MADD - T1 := T2 + T3 mod m (both < m)
+
+MADD:	PUSH	P,T1
+	CALL	NADD
+	EXCH	T4,(P)		;Carry on the stack, T4 = destination
+	PUSH	P,T4
+	MOVEI	T1,TMP		;Subtract m when it fits
+	MOVE	T2,T4
+	MOVEI	T3,MODN
+	CALL	NSUB
+	POP	P,T1		;T1 = destination
+	POP	P,T2		;T2 = carry
+	JUMPN	T2,MADD1	;Carry: the sum was >= 2^(32k) > m
+	JUMPN	T4,R		;Borrow: the sum was < m
+MADD1:	MOVEI	T2,TMP
+	JRST	NCOPY
+
+;MSUB - T1 := T2 - T3 mod m (both < m)
+
+MSUB:	PUSH	P,T1
+	CALL	NSUB
+	POP	P,T1
+	JUMPE	T4,R		;No borrow
+	MOVE	T2,T1
+	MOVEI	T3,MODN
+	JRST	NADD
+
+;NADD - T1 := T2 + T3 (k limbs), T4 := carry.  T1 may be T2 or T3.
+
+NADD:	PUSH	P,A
+	PUSH	P,A1
+	SETZ	T4,
+	MOVN	A1,NK
+	HRLZS	A1
+NADD1:	MOVE	A,(T2)
+	ADD	A,(T3)
+	ADD	A,T4
+	MOVE	T4,A
+	LSH	T4,-^D32
+	AND	A,M32
+	MOVEM	A,(T1)
+	ADDI	T1,1
+	ADDI	T2,1
+	ADDI	T3,1
+	AOBJN	A1,NADD1
+	POP	P,A1
+	POP	P,A
+	RET
+
+;NSUB - T1 := T2 - T3 (k limbs), T4 := borrow.  T1 may be T2 or T3.
+
+NSUB:	PUSH	P,A
+	PUSH	P,A1
+	SETZ	T4,
+	MOVN	A1,NK
+	HRLZS	A1
+NSUB1:	MOVE	A,(T2)
+	SUB	A,(T3)
+	SUB	A,T4
+	SETZ	T4,
+	JUMPGE	A,NSUB2
+	ADD	A,[1B3]		;+ 2^32
+	MOVEI	T4,1
+NSUB2:	MOVEM	A,(T1)
+	ADDI	T1,1
+	ADDI	T2,1
+	ADDI	T3,1
+	AOBJN	A1,NSUB1
+	POP	P,A1
+	POP	P,A
+	RET
+
+;NCOPY - T1 := T2 (all NW words)
+
+NCOPY:	HRL	T1,T2
+	MOVEI	T2,NW-1(T1)
+	BLT	T1,(T2)
+	RET
+
+;NEQ - skip if T1 = T2 (k limbs)
+
+NEQ:	MOVN	T3,NK
+	HRLZS	T3
+NEQ1:	MOVE	T4,(T1)
+	CAME	T4,(T2)
+	 RET
+	ADDI	T1,1
+	ADDI	T2,1
+	AOBJN	T3,NEQ1
+	RETSKP
+
+;NZERO - skip if T1 = 0 (k limbs)
+
+NZERO:	MOVN	T3,NK
+	HRLZS	T3
+NZERO1:	SKIPE	(T1)
+	 RET
+	ADDI	T1,1
+	AOBJN	T3,NZERO1
+	RETSKP
+
+;BELOW - skip if T1 < m.  INRNG - skip if 0 < T1 < m.
+
+INRNG:	PUSH	P,T1
+	CALL	NZERO
+	 SKIPA
+	JRST	[POP	P,T1
+		 RET]
+	POP	P,T1
+BELOW:	MOVE	T2,T1
+	MOVEI	T1,TMP
+	MOVEI	T3,MODN
+	CALL	NSUB
+	JUMPN	T4,RSKP		;Borrow: below
+	RET
+
+;BITT - T1 := bit T2 of the number at T1
+
+BITT:	MOVE	T3,T2
+	LSH	T3,-5
+	ADD	T1,T3
+	MOVE	T1,(T1)
+	ANDI	T2,37
+	MOVN	T2,T2
+	LSH	T1,(T2)
+	ANDI	T1,1
+	RET
+
+;LOADB - number T1 := big-endian bytes at T2, count T3 (at most NBY)
+
+LOADB:	PUSH	P,A
+	PUSH	P,A1
+	SETZM	(T1)		;Clear it
+	HRLZ	T4,T1
+	HRRI	T4,1(T1)
+	BLT	T4,NW-1(T1)
+	ADD	T2,T3		;T2 = just past the last byte
+	SETZ	T4,		;T4 = byte number from the end
+LOADB1:	SOJL	T3,LOADB2
+	SUBI	T2,1
+	MOVE	A,(T2)
+	ANDI	A,377
+	MOVE	A1,T4
+	ANDI	A1,3
+	LSH	A1,3
+	LSH	A,(A1)
+	MOVE	A1,T4
+	LSH	A1,-2
+	ADD	A1,T1
+	IORM	A,(A1)
+	AOJA	T4,LOADB1
+LOADB2:	POP	P,A1
+	POP	P,A
+	RET
+
+;GETMPI - number T1 := next mpint at PPTR (ending at PEND).  Skip if
+;it fits: not negative, at most NBY bytes without leading zeros.
+
+GETMPI:	MOVE	T2,PPTR
+	MOVEI	T3,4(T2)
+	CAMLE	T3,PEND
+	 RET
+	MOVE	T3,(T2)		;Length (4 bytes, big-endian)
+	LSH	T3,^D8
+	IOR	T3,1(T2)
+	LSH	T3,^D8
+	IOR	T3,2(T2)
+	LSH	T3,^D8
+	IOR	T3,3(T2)
+	ADDI	T2,4
+	MOVE	T4,T2
+	ADD	T4,T3
+	CAMLE	T4,PEND
+	 RET
+	MOVEM	T4,PPTR
+	JUMPE	T3,GETMP2	;Empty: zero
+	MOVE	T4,(T2)		;Negative?
+	TRNE	T4,200
+	 RET
+GETMP1:	JUMPE	T3,GETMP2	;Strip leading zeros
+	SKIPE	(T2)
+	 JRST	GETMP2
+	ADDI	T2,1
+	SOJA	T3,GETMP1
+GETMP2:	CAMLE	T3,NBY
+	 RET
+	CALL	LOADB
+	RETSKP
+
+R:	RET
+RSKP:	AOS	(P)
+	RET
+
+	LIT
+
+	END

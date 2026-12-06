@@ -8,10 +8,12 @@
 ;
 ;	ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... comment
 ;	ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ... comment
+;	ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAI... comment
+;	ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAI... comment
 ;
 ;Blank lines and lines starting with ; ! or # are ignored.  Other key
-;types (ECDSA) and lines with options (from=..., command=...) are
-;skipped with a note in the log.  The file is not used if anybody but its owner and
+;types and lines with options (from=..., command=...) are skipped with
+;a note in the log.  The file is not used if anybody but its owner and
 ;group may write or append to it (world write/append access).
 ;
 ;WHEEL is enabled only while the file is opened and read (it may be
@@ -22,7 +24,7 @@
 
 	EXTERN	UNAM,AKNAM,CAPON,CAPOFF,ERRMSG,R,RSKP
 	INTERN	KEYCHK,PKEY,KEYAUT,PKSIG,PKBA,PKBL,PKSGX,AUTHN,SDLEN,SDAT
-	INTERN	PKTYP,BPTR,BEND,RSARG
+	INTERN	PKTYP,BPTR,BEND,RSARG,ECARG
 
 AKMAX==^D10000			;Largest key file (characters)
 KLMAX==^D1000			;Longest line kept
@@ -30,10 +32,12 @@ KBMAX==^D700			;Longest decoded key blob (4096-bit RSA: 535)
 
 PKEY:	BLOCK	^D32		;Key offered by the client
 PKSIG:	BLOCK	1		;Request has a signature
-PKTYP:	BLOCK	1		;0 ssh-ed25519, 1 rsa-sha2-256, 2 rsa-sha2-512
+PKTYP:	BLOCK	1		;0 ssh-ed25519, 1 rsa-sha2-256, 2 rsa-sha2-512,
+				; 3 ecdsa-sha2-nistp256, 4 ecdsa-sha2-nistp384
 BPTR:	BLOCK	1		;Parsing a blob in PAY: where we are
 BEND:	BLOCK	1		; and its end
 RSARG:	BLOCK	11		;RSAVFY argument block
+ECARG:	BLOCK	7		;ECVRFY argument block
 PKBA:	BLOCK	1		;Key blob in PAY: address
 PKBL:	BLOCK	1		; and length
 PKSGX:	BLOCK	1		;Index in PAY where the signature starts
@@ -199,8 +203,9 @@ GETLN3:	SETZ	T1,
 	IDPB	T1,Q1
 	RETSKP
 
-;KEYLN - skip if the line in KLINE is "ssh-ed25519 <base64>" or
-;"ssh-rsa <base64>" and the decoded key blob is the one the client
+;KEYLN - skip if the line in KLINE is "<type> <base64>" (type
+;ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256 or ecdsa-sha2-nistp384) and
+;the decoded key blob is the one the client
 ;offered (PKBA/PKBL in PAY).
 
 KEYLN:	MOVE	Q1,[POINT 7,KLINE]
@@ -219,7 +224,15 @@ KEYLN:	MOVE	Q1,[POINT 7,KLINE]
 	CALL	KTYPE
 	 SKIPA
 	JRST	KEYLN2
-	TMSG	<[Skipped key line (only ssh-ed25519 and ssh-rsa keys are used): >
+	MOVE	T1,[POINT 7,[ASCIZ /ecdsa-sha2-nistp256 /]]
+	CALL	KTYPE
+	 SKIPA
+	JRST	KEYLN2
+	MOVE	T1,[POINT 7,[ASCIZ /ecdsa-sha2-nistp384 /]]
+	CALL	KTYPE
+	 SKIPA
+	JRST	KEYLN2
+	TMSG	<[Skipped key line (only ssh-ed25519, ssh-rsa and ECDSA P-256/P-384 keys are used): >
 	CALL	PRLINE
 	TMSG	<]
 >
